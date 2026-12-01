@@ -47,6 +47,11 @@ async function findTaskInOrg(taskId, orgId, projectId) {
 }
 
 /** Load per-org settings with sane defaults. */
+function toPositiveNumber(value, fallback) {
+  const n = parseFloat(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 async function loadOrgSettings(orgId) {
   const [rows] = await pool.query(
     `SELECT setting_key, setting_value
@@ -59,8 +64,9 @@ async function loadOrgSettings(orgId) {
     rows.map((r) => [r.setting_key, r.setting_value]),
   );
   return {
-    maxHours: parseFloat(map.max_hours_per_day ?? 8), // ← 8 now
-    overtimeThreshold: parseFloat(map.overtime_threshold ?? 8),
+    // Defaults to 8. Handles "", null, "0", "abc", missing rows, etc.
+    maxHours: toPositiveNumber(map.max_hours_per_day, 8),
+    overtimeThreshold: toPositiveNumber(map.overtime_threshold, 8),
   };
 }
 
