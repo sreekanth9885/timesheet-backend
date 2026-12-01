@@ -103,8 +103,13 @@ async function loadAndValidateEntity(conn, entity_type, entity_id, req, orgId) {
     );
   }
 
-  /* Self-approval / self-rejection guard */
-  if (Number(row.owner_id) === Number(req.user.id)) {
+  const isSelf = Number(row.owner_id) === Number(req.user.id);
+
+  const roleId = Number(req.user.role_id);
+  const roleMaySelfApprove =
+    roleId === ROLES.ORG_ADMIN || roleId === ROLES.SUPER_ADMIN;
+
+  if (isSelf && !roleMaySelfApprove) {
     throw Object.assign(
       new Error(
         `You cannot approve or reject your own ${entity_type}. ` +
@@ -114,7 +119,7 @@ async function loadAndValidateEntity(conn, entity_type, entity_id, req, orgId) {
     );
   }
 
-  return { meta, row };
+  return { meta, row, isSelf };
 }
 
 /* ── GET /api/approvals/pending ──────────────────────── */
@@ -195,7 +200,8 @@ async function processDecision(req, res, next, decision) {
 
     await conn.beginTransaction();
 
-    const { meta } = await loadAndValidateEntity(
+    // ← CHANGED: destructure isSelf from the validator
+    const { meta, isSelf } = await loadAndValidateEntity(
       conn,
       entity_type,
       entity_id,
@@ -206,7 +212,7 @@ async function processDecision(req, res, next, decision) {
     const newStatus =
       decision === "approved" ? meta.approvedValue : meta.rejectedValue;
 
-    /* 1. Record the decision (also gets organization_id) */
+    /* 1. Record the decision */
     await conn.query(
       `INSERT INTO approvals
          (entity_type, entity_id, approver_id, status, comments, organization_id)
@@ -233,13 +239,18 @@ async function processDecision(req, res, next, decision) {
 
     await conn.commit();
 
+    // ← CHANGED: include self_approval flag in the audit record
     await auditLog(
       req,
       decision === "approved" ? "APPROVE" : "REJECT",
       entity_type.toUpperCase(),
       entity_id,
       null,
-      { comments: comments || null, organization_id: orgId },
+      {
+        comments: comments || null,
+        organization_id: orgId,
+        self_approval: isSelf, // traceability for compliance / review
+      },
     );
 
     res.json({

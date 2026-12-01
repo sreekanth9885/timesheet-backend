@@ -12,28 +12,42 @@ function requireOrg(req) {
 }
 
 /* ── GET /api/departments ────────────────────────────── */
+/* ── GET /api/departments ────────────────────────────── */
 exports.getAll = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
     const { search, status } = req.query;
 
-    let where = `WHERE organization_id = ?`;
+    let where = `WHERE d.organization_id = ?`;
     const params = [orgId];
 
     if (search) {
-      where += ` AND name LIKE ?`;
+      where += ` AND d.name LIKE ?`;
       params.push(`%${search}%`);
     }
     if (status) {
-      where += ` AND status = ?`;
+      where += ` AND d.status = ?`;
       params.push(status);
     }
 
     const [departments] = await pool.query(
-      `SELECT id, name, description, status, organization_id, created_at
-         FROM departments
-         ${where}
-         ORDER BY name ASC`,
+      `SELECT
+         d.id,
+         d.name,
+         d.description,
+         d.status,
+         d.organization_id,
+         d.created_at,
+         (
+           SELECT COUNT(*)
+             FROM users u
+            WHERE u.department_id   = d.id
+              AND u.organization_id = d.organization_id
+              AND u.status          = 'active'
+         ) AS employee_count
+       FROM departments d
+       ${where}
+       ORDER BY d.name ASC`,
       params,
     );
 
