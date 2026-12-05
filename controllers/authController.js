@@ -30,12 +30,10 @@ exports.login = async (req, res, next) => {
 
     res.cookie("refreshToken", refreshToken, refreshCookieOptions);
 
-    await auditLog(
-      { user: { id: user.id }, ip: req.ip },
-      "LOGIN",
-      "USER",
-      user.id,
-    );
+    // CHANGED: attach the full user so auditLog sees organization_id
+    req.user = user;
+
+    await auditLog(req, "LOGIN", "USER", user.id);
 
     res.json({
       success: true,
