@@ -3,6 +3,18 @@ const jwt = require("jsonwebtoken");
 const pool = require("../config/database");
 const auditLog = require("../middleware/auditLog");
 const { authenticate } = require("../services/authService");
+const {
+  createRefreshToken,
+  rotateRefreshToken,
+  revokeRefreshToken,
+} = require("../services/refreshTokenService");
+const refreshCookieOptions = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: "lax",
+  path: "/api/auth",
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+};
 exports.login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
@@ -14,6 +26,9 @@ exports.login = async (req, res, next) => {
     }
 
     const { token, user } = await authenticate(email, password);
+    const refreshToken = await createRefreshToken(user.id);
+
+    res.cookie("refreshToken", refreshToken, refreshCookieOptions);
 
     await auditLog(
       { user: { id: user.id }, ip: req.ip },
@@ -39,9 +54,21 @@ exports.login = async (req, res, next) => {
 
 exports.logout = async (req, res, next) => {
   try {
-    // Token invalidation is handled client-side by deleting it
-    await auditLog(req, "LOGOUT", "USER", req.user.id);
-    res.json({ success: true, message: "Logged out successfully" });
+    const refreshToken = req.cookies?.refreshToken;
+
+    await revokeRefreshToken(refreshToken);
+
+    res.clearCookie("refreshToken", refreshCookieOptions);
+
+    // Audit only when an authenticated user is available.
+    if (req.user?.id) {
+      await auditLog(req, "LOGOUT", "USER", req.user.id);
+    }
+
+    return res.json({
+      success: true,
+      message: "Logged out successfully",
+    });
   } catch (error) {
     next(error);
   }
@@ -118,6 +145,50 @@ exports.updateProfile = async (req, res, next) => {
 
     res.json({ success: true, message: "Profile updated successfully" });
   } catch (error) {
+    next(error);
+  }
+};
+
+exports.refresh = async (req, res, next) => {
+  try {
+    const oldRefreshToken = req.cookies?.refreshToken;
+
+    const result = await rotateRefreshToken(oldRefreshToken);
+
+    const { user, refreshToken } = result;
+
+    const accessToken = jwt.sign(
+      {
+        id: user.id,
+        user_id: user.id,
+        role_id: user.role_id,
+        employee_id: user.employee_id,
+        organization_id: user.organization_id,
+        token_type: "access",
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "15m" },
+    );
+
+    res.cookie("refreshToken", refreshToken, refreshCookieOptions);
+
+    return res.json({
+      success: true,
+      message: "Token refreshed successfully",
+      data: {
+        token: accessToken,
+      },
+    });
+  } catch (error) {
+    if (error.status) {
+      res.clearCookie("refreshToken", refreshCookieOptions);
+
+      return res.status(error.status).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     next(error);
   }
 };

@@ -67,13 +67,14 @@ async function authenticate(rawEmail, password) {
   const token = jwt.sign(
     {
       id: user.id,
-      user_id: user.id, // per requirement
+      user_id: user.id,
       role_id: user.role_id,
       employee_id: user.employee_id,
       organization_id: user.organization_id,
+      token_type: "access",
     },
     process.env.JWT_SECRET,
-    { expiresIn: "1d" },
+    { expiresIn: "15m" },
   );
 
   delete user.password;

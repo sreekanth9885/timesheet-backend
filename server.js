@@ -1,7 +1,10 @@
 require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
+const cookieParser = require("cookie-parser");
 const path = require("path");
+
 const errorHandler = require("./middleware/errorHandler");
 const swaggerUi = require("swagger-ui-express");
 const swaggerSpec = require("./config/swagger");
@@ -20,12 +23,34 @@ const dashboardRoutes = require("./routes/dashboard.routes");
 const settingsRoutes = require("./routes/settings.routes");
 const auditRoutes = require("./routes/audit.routes");
 const organizationRoutes = require("./routes/organization.routes");
+
 const app = express();
 
-// Middleware
-app.use(cors());
+// CORS configuration
+const allowedOrigins = [process.env.FRONTEND_URL || "http://localhost:5173"];
+
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "x-client-public-key",
+      "Cache-Control",
+    ],
+  }),
+);
+
+// Body parsing
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// Cookie parsing - MUST be before auth routes
+app.use(cookieParser());
+
+// Static files
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 // Health Check
@@ -36,6 +61,7 @@ app.get("/health", (req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
 // Swagger Documentation
 app.use("/api-docs", swaggerUi.serve);
 app.get("/api-docs", swaggerUi.setup(swaggerSpec));
@@ -55,6 +81,7 @@ app.use("/api/settings", settingsRoutes);
 app.use("/api/audit-logs", auditRoutes);
 app.use("/api/organizations", organizationRoutes);
 app.use("/api/super-admin", require("./routes/superAdmin"));
+
 // Global Error Handler
 app.use(errorHandler);
 

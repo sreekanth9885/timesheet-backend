@@ -15,7 +15,12 @@ const auth = async (req, res, next) => {
     const token = authHeader.replace("Bearer ", "");
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
+    if (decoded.token_type && decoded.token_type !== "access") {
+      return res.status(401).json({
+        success: false,
+        message: "Invalid access token",
+      });
+    }
     // Support old tokens during migration.
     const [users] = await pool.query(
       `SELECT id, role_id, employee_id, organization_id
