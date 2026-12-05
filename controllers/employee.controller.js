@@ -27,7 +27,43 @@ async function findUserInOrg(userId, orgId) {
   );
   return rows[0] || null;
 }
+/* ── Deletion guard ──────────────────────────────────── */
 
+/** Task statuses that mean "no longer an active assignment". */
+const CLOSED_TASK_STATUSES = [
+  "completed",
+  "done",
+  "cancelled",
+  "canceled",
+  "closed",
+];
+
+/**
+ * Count records that make an employee un-deletable.
+ * Returns { timesheets, tasks } — any non-zero count blocks deletion.
+ */
+async function countEmployeeDependencies(userId, orgId) {
+  const [[timesheetRow]] = await pool.query(
+    `SELECT COUNT(*) AS total
+       FROM timesheet_entries
+      WHERE id = ? AND organization_id = ?`,
+    [userId, orgId],
+  );
+
+  const [[taskRow]] = await pool.query(
+    `SELECT COUNT(*) AS total
+       FROM tasks
+      WHERE assigned_to = ?
+        AND organization_id = ?
+        AND (status IS NULL OR status NOT IN (?))`,
+    [userId, orgId, CLOSED_TASK_STATUSES],
+  );
+
+  return {
+    timesheets: Number(timesheetRow.total) || 0,
+    tasks: Number(taskRow.total) || 0,
+  };
+}
 /* ── GET /api/employees ──────────────────────────────── */
 exports.getAll = async (req, res, next) => {
   try {
@@ -366,6 +402,18 @@ exports.delete = async (req, res, next) => {
       return res.status(400).json({
         success: false,
         message: "You cannot terminate your own account.",
+      });
+    }
+
+    /* ── NEW: block deletion when dependent records exist ── */
+    const deps = await countEmployeeDependencies(req.params.id, orgId);
+    if (deps.timesheets > 0 || deps.tasks > 0) {
+      await auditLog(req, "DELETE_BLOCKED", "USER", req.params.id, null, deps);
+      return res.status(400).json({
+        success: false,
+        message:
+          "Cannot delete employee with existing timesheet records or task assignments",
+        dependencies: deps, // optional: lets the UI show why
       });
     }
 
