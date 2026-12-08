@@ -214,17 +214,21 @@ exports.delete = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
 
-    /* Block delete if any employee is still in this dept */
+    /* Block delete only if active employees are still in this dept */
     const [assigned] = await pool.query(
-      `SELECT COUNT(*) AS n FROM users
-        WHERE department_id = ? AND organization_id = ?`,
+      `SELECT COUNT(*) AS n
+         FROM users
+        WHERE department_id = ?
+          AND organization_id = ?
+          AND status = 'active'`,
       [req.params.id, orgId],
     );
+
     if (assigned[0].n > 0) {
       return res.status(400).json({
         success: false,
         message:
-          "Cannot delete a department that still has employees assigned.",
+          "Cannot delete a department that still has active employees assigned.",
       });
     }
 
@@ -233,6 +237,7 @@ exports.delete = async (req, res, next) => {
         WHERE id = ? AND organization_id = ?`,
       [req.params.id, orgId],
     );
+
     if (!result.affectedRows) {
       return res
         .status(404)
@@ -242,6 +247,7 @@ exports.delete = async (req, res, next) => {
     await auditLog(req, "DELETE", "DEPARTMENT", req.params.id, null, {
       status: "inactive",
     });
+
     res.json({ success: true, message: "Department deactivated" });
   } catch (error) {
     if (error.status) {
