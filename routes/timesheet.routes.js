@@ -1,20 +1,27 @@
-const express = require('express');
+const express = require("express");
 const router = express.Router();
-const timesheetController = require('../controllers/timesheet.controller');
-const auth = require('../middleware/auth');
-const roleCheck = require('../middleware/roleCheck');
+const ctrl = require("../controllers/timesheet.controller");
+const auth = require("../middleware/auth");
+const roleCheck = require("../middleware/roleCheck");
 
 router.use(auth);
 
-router.get('/', roleCheck([1, 2]), timesheetController.getAll);
-router.get('/my/today', timesheetController.getMyToday);
-router.get('/my/week', timesheetController.getMyWeek);
-router.get('/my/month', timesheetController.getMyMonth);
-router.get('/my/history', timesheetController.getMyHistory);
-router.get('/:id', timesheetController.getById);
-router.post('/', timesheetController.create);
-router.put('/:id', timesheetController.update);
-router.delete('/:id', timesheetController.delete);
-router.post('/:id/submit', timesheetController.submit);
+router.get("/", roleCheck([1, 2]), ctrl.getAll);
+router.get("/my/today", ctrl.getMyToday);
+router.get("/my/week", ctrl.getMyWeek);
+router.get("/my/week/summary", ctrl.getMyWeekSummary);
+router.get("/my/history", ctrl.getMyHistory);
+
+/* bulk operations (the new way) */
+router.post("/bulk", ctrl.saveWeek);
+router.post("/submit-week", ctrl.submitWeek);
+
+/* individual entries (kept for backwards compatibility) */
+router.post("/", ctrl.create);
+router.get("/", ctrl.getAll);
+router.post("/:id/submit", ctrl.submit);
+router.get("/:id", ctrl.getById);
+router.put("/:id", ctrl.update);
+router.delete("/:id", ctrl.delete);
 
 module.exports = router;
