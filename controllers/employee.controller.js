@@ -3,8 +3,7 @@ const bcrypt = require("bcryptjs");
 const auditLog = require("../middleware/auditLog");
 
 const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 };
-
-/* ── Helpers ─────────────────────────────────────────── */
+const VALID_STATUSES = ["active", "inactive", "terminated"];
 
 function requireOrg(req) {
   const orgId = req.user?.organization_id;
@@ -345,37 +344,97 @@ exports.update = async (req, res, next) => {
 exports.updateStatus = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
-    const target = await findUserInOrg(req.params.id, orgId);
-    if (!target) {
+    const targetId = Number(req.params.id);
+    const { status } = req.body;
+
+    if (!VALID_STATUSES.includes(status)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid status" });
+    }
+    const [rows] = await pool.query(
+      `SELECT u.id, u.status, u.role_id
+         FROM users u
+        WHERE u.id = ? AND u.organization_id = ?
+        LIMIT 1`,
+      [targetId, orgId],
+    );
+    if (!rows.length) {
       return res
         .status(404)
         .json({ success: false, message: "Employee not found" });
     }
-
-    const { status } = req.body;
-    if (!["active", "inactive", "terminated"].includes(status)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid status",
+    const current = rows[0];
+    if (targetId === Number(req.user.id) && status !== "active") {
+      return res
+        .status(400)
+        .json({
+          success: false,
+          message: "You cannot change your own status.",
+        });
+    }
+    if (Number(current.role_id) === ROLES.SUPER_ADMIN) {
+      return res
+        .status(403)
+        .json({
+          success: false,
+          message: "Super admin status cannot be changed here.",
+        });
+    }
+    if (current.status === status) {
+      return res.json({
+        success: true,
+        message: "Status unchanged",
+        data: { id: targetId, status },
       });
     }
-
-    /* Org admin cannot deactivate themselves */
-    if (Number(req.params.id) === Number(req.user.id) && status !== "active") {
-      return res.status(400).json({
-        success: false,
-        message: "You cannot change your own status.",
-      });
+    if (
+      Number(current.role_id) === ROLES.ORG_ADMIN &&
+      current.status === "active" &&
+      status !== "active"
+    ) {
+      const [[{ activeAdmins }]] = await pool.query(
+        `SELECT COUNT(*) AS activeAdmins
+           FROM users
+          WHERE organization_id = ? AND role_id = ? AND status = 'active'`,
+        [orgId, ROLES.ORG_ADMIN],
+      );
+      if (Number(activeAdmins) <= 1) {
+        return res.status(400).json({
+          success: false,
+          message: "Cannot deactivate the last active administrator.",
+        });
+      }
     }
-
+    if (status === "terminated") {
+      const deps = await countEmployeeDependencies(targetId, orgId);
+      if (deps.timesheets > 0 || deps.tasks > 0) {
+        await auditLog(req, "DELETE_BLOCKED", "USER", targetId, null, deps);
+        return res.status(400).json({
+          success: false,
+          message:
+            "Cannot terminate employee with existing timesheet records or active task assignments.",
+          dependencies: deps, // surfaced to the UI
+        });
+      }
+    }
     await pool.query(
       `UPDATE users SET status = ? WHERE id = ? AND organization_id = ?`,
-      [status, req.params.id, orgId],
+      [status, targetId, orgId],
     );
-    await auditLog(req, "UPDATE_STATUS", "USER", req.params.id, null, {
-      status,
+    await auditLog(
+      req,
+      "UPDATE_STATUS",
+      "USER",
+      targetId,
+      { status: current.status },
+      { status },
+    );
+    res.json({
+      success: true,
+      message: `Employee marked as ${status}.`,
+      data: { id: targetId, status },
     });
-    res.json({ success: true, message: "Status updated" });
   } catch (error) {
     if (error.status) {
       return res
@@ -385,7 +444,6 @@ exports.updateStatus = async (req, res, next) => {
     next(error);
   }
 };
-
 /* ── DELETE /api/employees/:id (soft) ────────────────── */
 exports.delete = async (req, res, next) => {
   try {

@@ -15,6 +15,8 @@ const refreshCookieOptions = {
   path: "/api/auth",
   maxAge: 7 * 24 * 60 * 60 * 1000,
 };
+const NAME_MAX = 100;
+const MOBILE_RE = /^[0-9+\-\s()]{7,20}$/;
 exports.login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
@@ -92,13 +94,134 @@ exports.getMe = async (req, res, next) => {
   }
 };
 
+exports.updateProfile = async (req, res, next) => {
+  try {
+    const { mobile, first_name, last_name } = req.body;
+    const updates = {};
+
+    if (first_name !== undefined && first_name !== null) {
+      const v = String(first_name).trim();
+      if (!v) {
+        return res
+          .status(400)
+          .json({ success: false, message: "First name cannot be empty" });
+      }
+      if (v.length > NAME_MAX) {
+        return res
+          .status(400)
+          .json({ success: false, message: "First name is too long" });
+      }
+      updates.first_name = v;
+    }
+
+    if (last_name !== undefined && last_name !== null) {
+      const v = String(last_name).trim();
+      if (!v) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Last name cannot be empty" });
+      }
+      if (v.length > NAME_MAX) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Last name is too long" });
+      }
+      updates.last_name = v;
+    }
+
+    if (mobile !== undefined && mobile !== null) {
+      const v = String(mobile).trim();
+      if (v === "") {
+        updates.mobile = null; // allow clearing
+      } else if (!MOBILE_RE.test(v)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Invalid mobile number" });
+      } else {
+        updates.mobile = v;
+      }
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return res
+        .status(400)
+        .json({ success: false, message: "No fields to update" });
+    }
+
+    const setClause = Object.keys(updates)
+      .map((k) => `${k} = ?`)
+      .join(", ");
+    const values = [...Object.values(updates), req.user.id];
+
+    await pool.query(`UPDATE users SET ${setClause} WHERE id = ?`, values);
+    await auditLog(req, "UPDATE_PROFILE", "USER", req.user.id, null, updates);
+
+    // Return the refreshed user so the client can update its store.
+    const [rows] = await pool.query(
+      `SELECT u.id, u.employee_id, u.first_name, u.last_name,
+              CONCAT(u.first_name, ' ', COALESCE(u.last_name, '')) AS name,
+              u.email, u.mobile, u.designation, u.status, u.role_id,
+              u.organization_id, u.profile_photo, u.joining_date,
+              u.created_at, u.updated_at,
+              o.name AS organization_name, o.code AS organization_code
+         FROM users u
+         LEFT JOIN organizations o ON u.organization_id = o.id
+        WHERE u.id = ?`,
+      [req.user.id],
+    );
+
+    return res.json({
+      success: true,
+      message: "Profile updated successfully",
+      data: rows[0],
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/*  PUT /auth/change-password                                          */
+/* ------------------------------------------------------------------ */
 exports.changePassword = async (req, res, next) => {
   try {
     const { oldPassword, newPassword } = req.body;
+
     if (!oldPassword || !newPassword) {
       return res.status(400).json({
         success: false,
         message: "Old password and new password are required",
+      });
+    }
+
+    if (typeof newPassword !== "string" || newPassword.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must be at least 8 characters long",
+      });
+    }
+    if (!/[A-Z]/.test(newPassword)) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must contain at least one uppercase letter",
+      });
+    }
+    if (!/[a-z]/.test(newPassword)) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must contain at least one lowercase letter",
+      });
+    }
+    if (!/[0-9]/.test(newPassword)) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must contain at least one number",
+      });
+    }
+    if (oldPassword === newPassword) {
+      return res.status(400).json({
+        success: false,
+        message: "New password must differ from the current password",
       });
     }
 
@@ -114,34 +237,28 @@ exports.changePassword = async (req, res, next) => {
 
     const isMatch = await bcrypt.compare(oldPassword, users[0].password);
     if (!isMatch) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Current password does not match" });
+      return res.status(400).json({
+        success: false,
+        message: "Current password does not match",
+      });
     }
 
-    const hashed = await bcrypt.hash(newPassword, 10);
+    const hashed = await bcrypt.hash(newPassword, 12);
     await pool.query("UPDATE users SET password = ? WHERE id = ?", [
       hashed,
       req.user.id,
     ]);
+
     await auditLog(req, "CHANGE_PASSWORD", "USER", req.user.id);
 
-    res.json({ success: true, message: "Password updated successfully" });
-  } catch (error) {
-    next(error);
-  }
-};
+    // PRO TIP: if you want to log out *other* sessions, revoke all
+    // refresh tokens for this user here (keep the current one if you
+    // want the current session to survive). Left as a security note.
 
-exports.updateProfile = async (req, res, next) => {
-  try {
-    const { mobile, first_name, last_name } = req.body;
-    await pool.query(
-      "UPDATE users SET mobile = COALESCE(?, mobile), first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name) WHERE id = ?",
-      [mobile, first_name, last_name, req.user.id],
-    );
-    await auditLog(req, "UPDATE_PROFILE", "USER", req.user.id, null, req.body);
-
-    res.json({ success: true, message: "Profile updated successfully" });
+    return res.json({
+      success: true,
+      message: "Password updated successfully",
+    });
   } catch (error) {
     next(error);
   }
