@@ -5,6 +5,7 @@ const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 };
 
 const DEFAULT_MAX_HOURS_PER_DAY = 24; // hard safety cap
 const DEFAULT_OVERTIME_THRESHOLD = 8; // OT starts above this
+const DEFAULT_WEEKLY_TARGET_HOURS = 40;
 const OT_REASON = "Auto-generated from timesheet";
 
 /* ─────────────────────────── helpers ─────────────────────────── */
@@ -60,7 +61,7 @@ async function loadOrgSettings(orgId, conn = pool) {
   const [rows] = await conn.query(
     `SELECT setting_key, setting_value FROM settings
       WHERE organization_id = ?
-        AND setting_key IN ('max_hours_per_day', 'overtime_threshold')`,
+        AND setting_key IN ('max_hours_per_day', 'overtime_threshold', 'weekly_target_hours')`,
     [orgId],
   );
   const map = Object.fromEntries(
@@ -74,6 +75,11 @@ async function loadOrgSettings(orgId, conn = pool) {
     overtimeThreshold: toPositiveNumber(
       map.overtime_threshold,
       DEFAULT_OVERTIME_THRESHOLD,
+    ),
+    weeklyTargetHours: toPositiveNumber(
+      // 🐛 BUG_TMS_009
+      map.weekly_target_hours,
+      DEFAULT_WEEKLY_TARGET_HOURS,
     ),
   };
 }
@@ -227,7 +233,9 @@ async function syncOvertimeRequests(conn, { employeeId, orgId, date }) {
 }
 
 /* ═══════════════════════════════════════════════════════════════
-   POST /api/timesheets/bulk  —  primary endpoint for the UI
+   POST /api/timesheets/bulk
+   BUG_TMS_008 — submitted entries remain editable.
+   Only approved/rejected entries lock the week.
    ═══════════════════════════════════════════════════════════════ */
 exports.saveWeek = async (req, res, next) => {
   const conn = await pool.getConnection();
@@ -256,24 +264,31 @@ exports.saveWeek = async (req, res, next) => {
     const weekStart = week_start;
     const weekEnd = addDays(weekStart, 6);
 
-    const { maxHours, overtimeThreshold } = await loadOrgSettings(orgId, conn);
+    const { maxHours, overtimeThreshold, weeklyTargetHours } =
+      await loadOrgSettings(orgId, conn);
 
-    /* ── week-level lock check ── */
+    /* ── 🐛 BUG_TMS_008 FIX ──
+       Old check: `AND status <> 'draft'` → locked on 'submitted'
+       New check: `AND status IN ('approved','rejected')` → allows edits on
+       'submitted' while still protecting finalised (approved/rejected) weeks.
+    */
     const [lockedRows] = await conn.query(
       `SELECT COUNT(*) AS cnt FROM timesheet_entries
         WHERE employee_id = ? AND organization_id = ?
-          AND date BETWEEN ? AND ? AND status <> 'draft'`,
+          AND date BETWEEN ? AND ?
+          AND status IN ('approved','rejected')`,
       [employeeId, orgId, weekStart, weekEnd],
     );
     if (Number(lockedRows[0].cnt) > 0) {
       await conn.rollback();
       return res.status(400).json({
         success: false,
-        message: "This week is locked (already submitted or approved)",
+        message:
+          "This week contains approved or rejected entries and cannot be edited. Contact your manager.",
       });
     }
 
-    /* ── process deletes ── */
+    /* ── deletes — allow removing submitted entries too ── */
     const deleteIds = (delete_ids || [])
       .map(Number)
       .filter((n) => Number.isInteger(n) && n > 0);
@@ -282,7 +297,7 @@ exports.saveWeek = async (req, res, next) => {
       await conn.query(
         `DELETE FROM timesheet_entries
           WHERE id IN (?) AND employee_id = ? AND organization_id = ?
-            AND status = 'draft'`,
+            AND status IN ('draft','submitted')`,
         [deleteIds, employeeId, orgId],
       );
     }
@@ -322,7 +337,6 @@ exports.saveWeek = async (req, res, next) => {
       }
     }
 
-    /* ── per-day totals from payload ── */
     const payloadDayTotals = {};
     for (const e of prepared) {
       payloadDayTotals[e.date] = (payloadDayTotals[e.date] || 0) + e.hours;
@@ -365,11 +379,13 @@ exports.saveWeek = async (req, res, next) => {
             message: `Entry ${e.id} not found`,
           });
         }
-        if (existing[0].status !== "draft") {
+
+        /* 🐛 BUG_TMS_008 FIX — permit updating 'submitted' entries */
+        if (!["draft", "submitted"].includes(existing[0].status)) {
           await conn.rollback();
           return res.status(400).json({
             success: false,
-            message: `Entry ${e.id} is not a draft`,
+            message: `Entry ${e.id} is ${existing[0].status} and cannot be edited`,
           });
         }
 
@@ -418,7 +434,7 @@ exports.saveWeek = async (req, res, next) => {
       }
     }
 
-    /* ── recompute overtime for every affected day ── */
+    /* ── recompute overtime for affected days ── */
     const affectedDates = new Set(prepared.map((e) => e.date));
     for (const date of affectedDates) {
       await recomputeDailyOvertime(conn, {
@@ -429,7 +445,7 @@ exports.saveWeek = async (req, res, next) => {
       });
     }
 
-    /* ── persist notes ── */
+    /* ── notes ── */
     if (typeof notes === "string") {
       await conn.query(
         `INSERT INTO timesheet_weeks
@@ -440,10 +456,10 @@ exports.saveWeek = async (req, res, next) => {
       );
     }
 
-    /* ── submit? ── */
+    /* ── submit ── */
     if (submit) {
       const [weekEntries] = await conn.query(
-        `SELECT id, date, overtime_hours, description FROM timesheet_entries
+        `SELECT id, date,total_hours, overtime_hours, description FROM timesheet_entries
           WHERE employee_id = ? AND organization_id = ?
             AND date BETWEEN ? AND ?
           FOR UPDATE`,
@@ -457,7 +473,18 @@ exports.saveWeek = async (req, res, next) => {
           message: "No entries to submit",
         });
       }
-
+      /* 🐛 BUG_TMS_009 — weekly target gate */
+      const weeklyTotal = weekEntries.reduce(
+        (sum, e) => sum + Number(e.total_hours || 0),
+        0,
+      );
+      if (weeklyTotal < weeklyTargetHours) {
+        await conn.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Weekly target of ${weeklyTargetHours}h not reached. Currently logged: ${weeklyTotal.toFixed(2)}h — need ${(weeklyTargetHours - weeklyTotal).toFixed(2)}h more.`,
+        });
+      }
       const missing = weekEntries.find(
         (e) =>
           Number(e.overtime_hours) > 0 &&
@@ -473,12 +500,15 @@ exports.saveWeek = async (req, res, next) => {
         });
       }
 
+      /* Flip drafts → submitted. Submitted entries stay submitted (no-op).
+         This makes re-submit idempotent — safe to call multiple times. */
       await conn.query(
         `UPDATE timesheet_entries SET status = 'submitted'
           WHERE employee_id = ? AND organization_id = ?
             AND date BETWEEN ? AND ? AND status = 'draft'`,
         [employeeId, orgId, weekStart, weekEnd],
       );
+
       await conn.query(
         `INSERT INTO timesheet_weeks
            (employee_id, week_start, notes, status, submitted_at,
@@ -1006,9 +1036,9 @@ exports.submitWeek = async (req, res, next) => {
       });
     }
     const weekEnd = addDays(week_start, 6);
-
+    const { weeklyTargetHours } = await loadOrgSettings(orgId, conn);
     const [entries] = await conn.query(
-      `SELECT id, date, overtime_hours, description
+      `SELECT id, date, total_hours, overtime_hours, description
          FROM timesheet_entries
         WHERE employee_id = ? AND organization_id = ?
           AND date BETWEEN ? AND ? AND status = 'draft'
@@ -1023,7 +1053,21 @@ exports.submitWeek = async (req, res, next) => {
         message: "No draft entries to submit",
       });
     }
-
+    const [sumRow] = await conn.query(
+      `SELECT COALESCE(SUM(total_hours), 0) AS total
+         FROM timesheet_entries
+        WHERE employee_id = ? AND organization_id = ?
+          AND date BETWEEN ? AND ?`,
+      [employeeId, orgId, week_start, weekEnd],
+    );
+    const weeklyTotal = Number(sumRow[0].total || 0);
+    if (weeklyTotal < weeklyTargetHours) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: `Weekly target of ${weeklyTargetHours}h not reached. Currently logged: ${weeklyTotal.toFixed(2)}h — need ${(weeklyTargetHours - weeklyTotal).toFixed(2)}h more.`,
+      });
+    }
     const missing = entries.find(
       (e) =>
         Number(e.overtime_hours) > 0 &&
