@@ -17,9 +17,11 @@ const refreshCookieOptions = {
 };
 const NAME_MAX = 100;
 const MOBILE_RE = /^[0-9+\-\s()]{7,20}$/;
+
 exports.login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
+
     if (!email || !password) {
       return res.status(400).json({
         success: false,
@@ -27,27 +29,49 @@ exports.login = async (req, res, next) => {
       });
     }
 
-    const { token, user } = await authenticate(email, password);
-    const refreshToken = await createRefreshToken(user.id);
+    // Start the absolute session timer.
+    const sessionExpiresAt = new Date(
+      Date.now() + Number(process.env.SESSION_TIMEOUT_MINUTES || 2) * 60 * 1000,
+    );
 
-    res.cookie("refreshToken", refreshToken, refreshCookieOptions);
+    const { token, user } = await authenticate(
+      email,
+      password,
+      sessionExpiresAt,
+    );
 
-    // CHANGED: attach the full user so auditLog sees organization_id
+    const refreshToken = await createRefreshToken(
+      user.id,
+      pool,
+      sessionExpiresAt,
+    );
+
+    res.cookie("refreshToken", refreshToken, {
+      ...refreshCookieOptions,
+      maxAge: Math.max(0, sessionExpiresAt.getTime() - Date.now()),
+    });
+
     req.user = user;
 
     await auditLog(req, "LOGIN", "USER", user.id);
 
-    res.json({
+    return res.json({
       success: true,
       message: "Logged in successfully",
-      data: { token, user },
+      data: {
+        token,
+        user,
+        sessionExpiresAt: sessionExpiresAt.toISOString(),
+      },
     });
   } catch (err) {
     if (err.status) {
-      return res
-        .status(err.status)
-        .json({ success: false, message: err.message });
+      return res.status(err.status).json({
+        success: false,
+        message: err.message,
+      });
     }
+
     next(err);
   }
 };
@@ -270,7 +294,15 @@ exports.refresh = async (req, res, next) => {
 
     const result = await rotateRefreshToken(oldRefreshToken);
 
-    const { user, refreshToken } = result;
+    const { user, refreshToken, sessionExpiresAt } = result;
+
+    const remainingTime = new Date(sessionExpiresAt).getTime() - Date.now();
+
+    if (remainingTime <= 0) {
+      throw Object.assign(new Error("Session expired. Please login again."), {
+        status: 401,
+      });
+    }
 
     const accessToken = jwt.sign(
       {
@@ -280,18 +312,26 @@ exports.refresh = async (req, res, next) => {
         employee_id: user.employee_id,
         organization_id: user.organization_id,
         token_type: "access",
+
+        session_exp: Math.floor(new Date(sessionExpiresAt).getTime() / 1000),
       },
       process.env.JWT_SECRET,
-      { expiresIn: "15m" },
+      {
+        expiresIn: process.env.JWT_EXPIRES_IN || "15m",
+      },
     );
 
-    res.cookie("refreshToken", refreshToken, refreshCookieOptions);
+    res.cookie("refreshToken", refreshToken, {
+      ...refreshCookieOptions,
+      maxAge: remainingTime,
+    });
 
     return res.json({
       success: true,
       message: "Token refreshed successfully",
       data: {
         token: accessToken,
+        sessionExpiresAt: new Date(sessionExpiresAt).toISOString(),
       },
     });
   } catch (error) {

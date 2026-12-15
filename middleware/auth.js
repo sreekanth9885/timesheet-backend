@@ -5,29 +5,37 @@ const auth = async (req, res, next) => {
   try {
     const authHeader = req.header("Authorization");
 
-    if (!authHeader) {
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
         message: "Access denied. No token provided.",
       });
     }
 
-    const token = authHeader.replace("Bearer ", "");
-
+    const token = authHeader.substring(7);
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (decoded.token_type && decoded.token_type !== "access") {
+
+    if (decoded.token_type !== "access") {
       return res.status(401).json({
         success: false,
         message: "Invalid access token",
       });
     }
-    // Support old tokens during migration.
+
+    // Enforce absolute session expiry.
+    if (!decoded.session_exp || Date.now() >= decoded.session_exp * 1000) {
+      return res.status(401).json({
+        success: false,
+        message: "Session expired. Please login again.",
+      });
+    }
+
     const [users] = await pool.query(
       `SELECT id, role_id, employee_id, organization_id
-             FROM users
-             WHERE id = ?
-               AND status = 'active'
-             LIMIT 1`,
+       FROM users
+       WHERE id = ?
+         AND status = 'active'
+       LIMIT 1`,
       [decoded.id],
     );
 
@@ -40,11 +48,7 @@ const auth = async (req, res, next) => {
 
     const user = users[0];
 
-    // New tokens must match the user's current organization.
-    if (
-      decoded.organization_id &&
-      Number(decoded.organization_id) !== Number(user.organization_id)
-    ) {
+    if (Number(decoded.organization_id) !== Number(user.organization_id)) {
       return res.status(403).json({
         success: false,
         message: "Invalid organization context",
@@ -61,11 +65,14 @@ const auth = async (req, res, next) => {
 
     req.organizationId = user.organization_id;
 
-    next();
+    return next();
   } catch (error) {
     return res.status(401).json({
       success: false,
-      message: "Invalid token.",
+      message:
+        error.name === "TokenExpiredError"
+          ? "Access token expired"
+          : "Invalid token.",
     });
   }
 };

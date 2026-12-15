@@ -1,20 +1,39 @@
 const crypto = require("crypto");
 const pool = require("../config/database");
 
-const REFRESH_TOKEN_DAYS = 7;
+const REFRESH_TOKEN_DAYS = Number(process.env.REFRESH_TOKEN_DAYS || 7);
+
+const SESSION_TIMEOUT_MINUTES = Number(
+  process.env.SESSION_TIMEOUT_MINUTES || 2,
+);
 
 function hashToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-async function createRefreshToken(userId, connection = pool) {
+async function createRefreshToken(
+  userId,
+  connection = pool,
+  sessionExpiresAt = null,
+) {
   const token = crypto.randomBytes(64).toString("hex");
+
+  const expiry =
+    sessionExpiresAt ||
+    new Date(Date.now() + SESSION_TIMEOUT_MINUTES * 60 * 1000);
 
   await connection.query(
     `INSERT INTO refresh_tokens
-      (user_id, token_hash, expires_at)
-     VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 7 DAY))`,
-    [userId, hashToken(token)],
+      (user_id, token_hash, expires_at, session_expires_at)
+     VALUES (
+       ?, ?,
+       LEAST(
+         DATE_ADD(NOW(), INTERVAL ? DAY),
+         ?
+       ),
+       ?
+     )`,
+    [userId, hashToken(token), REFRESH_TOKEN_DAYS, expiry, expiry],
   );
 
   return token;
@@ -22,9 +41,7 @@ async function createRefreshToken(userId, connection = pool) {
 
 async function rotateRefreshToken(oldToken) {
   if (!oldToken) {
-    throw Object.assign(new Error("Refresh token required"), {
-      status: 401,
-    });
+    throw Object.assign(new Error("Refresh token required"), { status: 401 });
   }
 
   const connection = await pool.getConnection();
@@ -36,6 +53,7 @@ async function rotateRefreshToken(oldToken) {
       `SELECT
           rt.id AS refresh_id,
           rt.user_id,
+          rt.session_expires_at,
           u.role_id,
           u.employee_id,
           u.organization_id,
@@ -47,15 +65,17 @@ async function rotateRefreshToken(oldToken) {
        WHERE rt.token_hash = ?
          AND rt.revoked_at IS NULL
          AND rt.expires_at > NOW()
+         AND rt.session_expires_at > NOW()
        LIMIT 1
        FOR UPDATE`,
       [hashToken(oldToken)],
     );
 
     if (!rows.length) {
-      throw Object.assign(new Error("Refresh token expired or invalid"), {
-        status: 401,
-      });
+      throw Object.assign(
+        new Error("Session expired or refresh token invalid"),
+        { status: 401 },
+      );
     }
 
     const user = rows[0];
@@ -67,7 +87,8 @@ async function rotateRefreshToken(oldToken) {
       await connection.query(
         `UPDATE refresh_tokens
          SET revoked_at = NOW()
-         WHERE user_id = ? AND revoked_at IS NULL`,
+         WHERE user_id = ?
+           AND revoked_at IS NULL`,
         [user.user_id],
       );
 
@@ -78,7 +99,7 @@ async function rotateRefreshToken(oldToken) {
       });
     }
 
-    // Revoke the previous token.
+    // Revoke previous token.
     await connection.query(
       `UPDATE refresh_tokens
        SET revoked_at = NOW()
@@ -86,13 +107,18 @@ async function rotateRefreshToken(oldToken) {
       [user.refresh_id],
     );
 
-    // Create replacement token.
-    const newRefreshToken = await createRefreshToken(user.user_id, connection);
+    // Preserve original session expiry.
+    const newRefreshToken = await createRefreshToken(
+      user.user_id,
+      connection,
+      user.session_expires_at,
+    );
 
     await connection.commit();
 
     return {
       refreshToken: newRefreshToken,
+      sessionExpiresAt: user.session_expires_at,
       user: {
         id: user.user_id,
         role_id: user.role_id,

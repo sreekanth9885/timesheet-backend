@@ -5,7 +5,7 @@ const { ORG_STATUS } = require("../config/constants");
 
 const INVALID = "Invalid email or password";
 
-async function authenticate(rawEmail, password) {
+async function authenticate(rawEmail, password, sessionExpiresAt) {
   const email = String(rawEmail).trim().toLowerCase();
 
   const [rows] = await pool.query(
@@ -72,9 +72,13 @@ async function authenticate(rawEmail, password) {
       employee_id: user.employee_id,
       organization_id: user.organization_id,
       token_type: "access",
+
+      session_exp: Math.floor(new Date(sessionExpiresAt).getTime() / 1000),
     },
     process.env.JWT_SECRET,
-    { expiresIn: "15m" },
+    {
+      expiresIn: process.env.JWT_EXPIRES_IN || "15m",
+    },
   );
 
   delete user.password;
