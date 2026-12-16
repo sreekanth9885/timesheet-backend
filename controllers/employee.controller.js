@@ -191,9 +191,10 @@ exports.create = async (req, res, next) => {
       department_id,
       designation,
       role_id,
+      reporting_manager_id,
+      joining_date,
     } = req.body;
 
-    /* Cannot create super admins from the org console */
     if (Number(role_id) === ROLES.SUPER_ADMIN) {
       return res.status(400).json({
         success: false,
@@ -201,8 +202,6 @@ exports.create = async (req, res, next) => {
       });
     }
 
-    /* Duplicate check must also be per-org (emails are globally unique in schema,
-       but employee_id is scoped per-org conceptually) */
     const [existing] = await pool.query(
       `SELECT id FROM users
         WHERE organization_id = ?
@@ -217,7 +216,6 @@ exports.create = async (req, res, next) => {
       });
     }
 
-    /* If department_id supplied, verify it belongs to this org */
     if (department_id) {
       const [dept] = await pool.query(
         `SELECT id FROM departments WHERE id = ? AND organization_id = ? LIMIT 1`,
@@ -231,13 +229,25 @@ exports.create = async (req, res, next) => {
       }
     }
 
+    // Validate reporting manager belongs to same org
+    if (reporting_manager_id) {
+      const mgr = await findUserInOrg(reporting_manager_id, orgId);
+      if (!mgr) {
+        return res.status(400).json({
+          success: false,
+          message: "Reporting manager does not belong to your organization",
+        });
+      }
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const [result] = await pool.query(
       `INSERT INTO users
          (employee_id, first_name, last_name, email, password,
-          mobile, department_id, designation, role_id, organization_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          mobile, department_id, designation, role_id,
+          reporting_manager_id, joining_date, organization_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         employee_id,
         first_name,
@@ -248,6 +258,8 @@ exports.create = async (req, res, next) => {
         department_id || null,
         designation || null,
         role_id,
+        reporting_manager_id || null,
+        joining_date || null,
         orgId,
       ],
     );
@@ -256,6 +268,8 @@ exports.create = async (req, res, next) => {
       employee_id,
       email,
       organization_id: orgId,
+      reporting_manager_id: reporting_manager_id || null,
+      joining_date: joining_date || null,
     });
 
     res.status(201).json({ success: true, data: { id: result.insertId } });
@@ -287,9 +301,10 @@ exports.update = async (req, res, next) => {
       department_id,
       designation,
       role_id,
+      reporting_manager_id,
+      joining_date,
     } = req.body;
 
-    /* Prevent escalating someone to super admin */
     if (role_id !== undefined && Number(role_id) === ROLES.SUPER_ADMIN) {
       return res.status(400).json({
         success: false,
@@ -297,7 +312,6 @@ exports.update = async (req, res, next) => {
       });
     }
 
-    /* Department must belong to the same org */
     if (department_id) {
       const [dept] = await pool.query(
         `SELECT id FROM departments WHERE id = ? AND organization_id = ? LIMIT 1`,
@@ -311,10 +325,27 @@ exports.update = async (req, res, next) => {
       }
     }
 
+    if (reporting_manager_id) {
+      if (Number(reporting_manager_id) === Number(req.params.id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Employee cannot be their own reporting manager",
+        });
+      }
+      const mgr = await findUserInOrg(reporting_manager_id, orgId);
+      if (!mgr) {
+        return res.status(400).json({
+          success: false,
+          message: "Reporting manager does not belong to your organization",
+        });
+      }
+    }
+
     await pool.query(
       `UPDATE users
           SET first_name = ?, last_name = ?, mobile = ?,
-              department_id = ?, designation = ?, role_id = ?
+              department_id = ?, designation = ?, role_id = ?,
+              reporting_manager_id = ?, joining_date = ?
         WHERE id = ? AND organization_id = ?`,
       [
         first_name,
@@ -323,6 +354,8 @@ exports.update = async (req, res, next) => {
         department_id || null,
         designation || null,
         role_id,
+        reporting_manager_id || null,
+        joining_date || null,
         req.params.id,
         orgId,
       ],
@@ -503,7 +536,7 @@ exports.getProfile = async (req, res, next) => {
       });
     }
 
-    // 1. Employee Details + Department + Role + Reporting Manager
+    // 1. Employee details + department + role + reporting manager
     const [employees] = await pool.query(
       `SELECT
           u.id,
@@ -559,111 +592,178 @@ exports.getProfile = async (req, res, next) => {
       .filter(Boolean)
       .join(" • ");
 
-    // 2. This Month Hours + Regular + Overtime
+    // 2. This Month Hours — ONLY approved timesheet entries
     const [[monthStats]] = await pool.query(
       `SELECT
           COALESCE(SUM(t.total_hours), 0) AS month_hours,
-          COALESCE(SUM(t.regular_hours), 0) AS regular_hours,
-          COALESCE(SUM(t.overtime_hours), 0) AS overtime_hours
+          COALESCE(SUM(t.regular_hours), 0) AS regular_hours
        FROM timesheet_entries t
        WHERE t.employee_id = ?
          AND t.organization_id = ?
+         AND t.status = 'approved'
          AND t.date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
          AND t.date < DATE_ADD(DATE_FORMAT(CURDATE(), '%Y-%m-01'), INTERVAL 1 MONTH)`,
       [employeeId, orgId],
     );
 
-    // Pending overtime approval hours (current month or overall pending)
-    const [[pendingOt]] = await pool.query(
-      `SELECT COALESCE(SUM(extra_hours), 0) AS pending_overtime
+    // Overtime approved vs pending from overtime_requests
+    const [[overtimeStats]] = await pool.query(
+      `SELECT
+          COALESCE(SUM(CASE WHEN status = 'approved' THEN extra_hours ELSE 0 END), 0) AS approved_overtime,
+          COALESCE(SUM(CASE WHEN status = 'pending'  THEN extra_hours ELSE 0 END), 0) AS pending_overtime
        FROM overtime_requests
        WHERE employee_id = ?
-         AND organization_id = ?
-         AND status = 'pending'`,
+         AND organization_id = ?`,
       [employeeId, orgId],
     );
 
-    // 3. Assigned Projects & Allocation (from project_employees, not just logged timesheets)
-    // 3. Assigned Projects & Allocation
-    // Includes projects from project_employees, timesheet_entries, or assigned tasks
+    // 3. Assigned Projects — strictly from project_employees (Projects module)
     const [projects] = await pool.query(
       `SELECT
-      p.id,
-      p.project_code,
-      p.name,
-      p.status,
-      p.budget_hours,
-      COALESCE(pe.allocation_percentage, 0) AS allocation_percentage,
-      pe.start_date,
-      pe.end_date,
-      COALESCE(ts.timesheet_entries, 0) AS timesheet_entries,
-      COALESCE(ts.total_hours, 0) AS total_hours
-   FROM projects p
-   LEFT JOIN project_employees pe
-     ON pe.project_id = p.id
-    AND pe.employee_id = ?
-    AND pe.organization_id = p.organization_id
-   LEFT JOIN (
-     SELECT
-       project_id,
-       COUNT(*) AS timesheet_entries,
-       COALESCE(SUM(total_hours), 0) AS total_hours
-     FROM timesheet_entries
-     WHERE employee_id = ?
-       AND organization_id = ?
-     GROUP BY project_id
-   ) ts ON ts.project_id = p.id
-   LEFT JOIN (
-     SELECT DISTINCT project_id
-     FROM tasks
-     WHERE assigned_to = ?
-       AND organization_id = ?
-   ) tk ON tk.project_id = p.id
-   WHERE p.organization_id = ?
-     AND (
-       pe.id IS NOT NULL
-       OR ts.project_id IS NOT NULL
-       OR tk.project_id IS NOT NULL
-     )
-   ORDER BY p.status = 'active' DESC, total_hours DESC`,
-      [employeeId, employeeId, orgId, employeeId, orgId, orgId],
+          p.id,
+          p.project_code,
+          p.name,
+          p.status,
+          p.budget_hours,
+          COALESCE(pe.allocation_percentage, 0) AS allocation_percentage,
+          pe.start_date,
+          pe.end_date,
+          COALESCE(ts.timesheet_entries, 0) AS timesheet_entries,
+          COALESCE(ts.total_hours, 0) AS total_hours
+       FROM project_employees pe
+       INNER JOIN projects p
+         ON p.id = pe.project_id
+        AND p.organization_id = pe.organization_id
+       LEFT JOIN (
+         SELECT project_id,
+                COUNT(*) AS timesheet_entries,
+                COALESCE(SUM(total_hours), 0) AS total_hours
+         FROM timesheet_entries
+         WHERE employee_id = ?
+           AND organization_id = ?
+         GROUP BY project_id
+       ) ts ON ts.project_id = p.id
+       WHERE pe.employee_id = ?
+         AND pe.organization_id = ?
+       ORDER BY p.status = 'active' DESC, p.name ASC`,
+      [employeeId, orgId, employeeId, orgId],
     );
 
     const activeProjects = projects.filter((p) => p.status === "active");
 
-    // 4. Assigned Tickets / Tasks (TSK / CHG / INC)
-    // NOTE: Adjust ticket_type if you have a separate tickets table or column
-    const [tickets] = await pool.query(
+    // 4. Tickets: TSK (tasks) + CHG (changes) + INC (incidents)
+    const [taskRows] = await pool.query(
       `SELECT
           t.id,
           t.name,
           t.description,
-          t.project_id,
-          p.project_code,
-          p.name AS project_name,
           t.priority,
           t.status,
           t.due_date,
           t.estimated_hours,
           t.actual_hours,
-          t.created_at
+          t.project_id,
+          p.project_code,
+          p.name AS project_name,
+          CONCAT('TSK-', LPAD(t.id, 3, '0')) AS ticket_code
        FROM tasks t
        INNER JOIN projects p
          ON p.id = t.project_id
         AND p.organization_id = t.organization_id
        WHERE t.organization_id = ?
-         AND t.assigned_to = ?
-       ORDER BY FIELD(t.status, 'in_progress', 'pending', 'on_hold', 'completed', 'rejected'), t.due_date ASC`,
-      [orgId, employeeId],
+         AND (
+           t.assigned_to = ?
+           OR t.id IN (
+             SELECT task_id FROM timesheet_entries
+             WHERE employee_id = ? AND organization_id = ? AND task_id IS NOT NULL
+           )
+         )
+       ORDER BY FIELD(t.status, 'in_progress','pending','on_hold','completed','rejected'),
+                t.due_date ASC`,
+      [orgId, employeeId, employeeId, orgId],
     );
 
-    const activeStatuses = ["pending", "in_progress", "on_hold"];
-    const activeTickets = tickets.filter((t) =>
-      activeStatuses.includes(t.status),
+    const [changeRows] = await pool.query(
+      `SELECT
+          c.id,
+          c.change_number AS ticket_code,
+          c.title AS name,
+          c.description,
+          c.environment,
+          c.approval_status AS status,
+          c.deployment_window AS due_date,
+          'medium' AS priority,
+          c.project_id,
+          p.project_code,
+          p.name AS project_name
+       FROM changes c
+       LEFT JOIN projects p
+         ON p.id = c.project_id AND p.organization_id = c.organization_id
+       WHERE c.organization_id = ?
+         AND (
+           c.assigned_to = ?
+           OR c.created_by = ?
+           OR c.linked_task_id IN (
+             SELECT id FROM tasks WHERE assigned_to = ? AND organization_id = ?
+           )
+         )
+       ORDER BY c.deployment_window ASC`,
+      [orgId, employeeId, employeeId, employeeId, orgId],
     );
-    const completedTickets = tickets.filter((t) => t.status === "completed");
 
-    // 5. Recent Weekly Timesheet & Overtime Activity
+    let incidentRows = [];
+    try {
+      const [rows] = await pool.query(
+        `SELECT
+            i.id,
+            COALESCE(i.incident_number, CONCAT('INC-', LPAD(i.id, 3, '0'))) AS ticket_code,
+            i.title AS name,
+            i.description,
+            i.priority,
+            i.status,
+            i.created_at AS due_date,
+            i.project_id,
+            p.project_code,
+            p.name AS project_name
+         FROM incidents i
+         LEFT JOIN projects p
+           ON p.id = i.project_id AND p.organization_id = i.organization_id
+         WHERE i.organization_id = ?
+           AND i.assigned_to = ?
+         ORDER BY i.created_at DESC`,
+        [orgId, employeeId],
+      );
+      incidentRows = rows;
+    } catch (_) {
+      incidentRows = []; // incidents table may not exist yet
+    }
+
+    const ACTIVE_TASK_STATUSES = ["pending", "in_progress", "on_hold"];
+    const ACTIVE_CHANGE_STATUSES = ["PENDING CAB", "APPROVED"];
+    const ACTIVE_INCIDENT_STATUSES = ["open", "in_progress", "on_hold"];
+
+    const activeTasksList = taskRows.filter((t) =>
+      ACTIVE_TASK_STATUSES.includes(t.status),
+    );
+    const activeChangesList = changeRows.filter((c) =>
+      ACTIVE_CHANGE_STATUSES.includes(c.status),
+    );
+    const activeIncidentsList = incidentRows.filter((i) =>
+      ACTIVE_INCIDENT_STATUSES.includes(i.status),
+    );
+
+    const allTickets = [
+      ...taskRows.map((t) => ({ ...t, ticket_type: "TSK" })),
+      ...changeRows.map((c) => ({ ...c, ticket_type: "CHG" })),
+      ...incidentRows.map((i) => ({ ...i, ticket_type: "INC" })),
+    ];
+
+    const activeTicketsTotal =
+      activeTasksList.length +
+      activeChangesList.length +
+      activeIncidentsList.length;
+
+    // 5. Recent weekly timesheet activity
     const [recentActivity] = await pool.query(
       `SELECT
           weekly.week_start,
@@ -691,7 +791,7 @@ exports.getProfile = async (req, res, next) => {
       [employeeId, orgId, employeeId, orgId],
     );
 
-    // 6. Full Timesheet History (Weeks + Entries)
+    // 6. Full Timesheet History
     const [timesheetHistory] = await pool.query(
       `SELECT
           tw.id,
@@ -744,33 +844,6 @@ exports.getProfile = async (req, res, next) => {
       [employeeId, orgId],
     );
 
-    // 8. Pending Approvals count / list (from approvals table)
-    const [approvals] = await pool.query(
-      `SELECT
-          a.id,
-          a.entity_type,
-          a.entity_id,
-          a.status,
-          a.comments,
-          a.created_at,
-          a.updated_at,
-          CONCAT(ap.first_name, ' ', ap.last_name) AS approver_name
-       FROM approvals a
-       LEFT JOIN users ap ON ap.id = a.approver_id
-       WHERE a.organization_id = ?
-         AND (
-           (a.entity_type = 'timesheet' AND a.entity_id IN (
-              SELECT id FROM timesheet_weeks WHERE employee_id = ? AND organization_id = ?
-           ))
-           OR (a.entity_type = 'overtime' AND a.entity_id IN (
-              SELECT id FROM overtime_requests WHERE employee_id = ? AND organization_id = ?
-           ))
-         )
-       ORDER BY a.created_at DESC
-       LIMIT 20`,
-      [orgId, employeeId, orgId, employeeId, orgId],
-    );
-
     return res.json({
       success: true,
       data: {
@@ -778,13 +851,14 @@ exports.getProfile = async (req, res, next) => {
         summary: {
           this_month_hours: Number(monthStats.month_hours),
           regular_hours: Number(monthStats.regular_hours),
-          overtime_logged: Number(monthStats.overtime_hours),
-          pending_overtime_hours: Number(pendingOt.pending_overtime),
+          overtime_logged: Number(overtimeStats.approved_overtime),
+          pending_overtime_hours: Number(overtimeStats.pending_overtime),
           assigned_projects_count: activeProjects.length,
           assigned_projects_names: activeProjects.map((p) => p.name),
-          active_tickets_total: activeTickets.length,
-          active_tasks_count: activeTickets.length, // Update when CHG/INC separated
-          active_incidents_count: 0, // Update with incidents table
+          active_tickets_total: activeTicketsTotal,
+          active_tasks_count: activeTasksList.length,
+          active_changes_count: activeChangesList.length,
+          active_incidents_count: activeIncidentsList.length,
         },
         projects,
         recent_activity: recentActivity,
@@ -795,19 +869,23 @@ exports.getProfile = async (req, res, next) => {
           },
           timesheet_history: timesheetHistory,
           assigned_tickets: {
-            total: tickets.length,
-            active: activeTickets.length,
-            completed: completedTickets.length,
+            total: allTickets.length,
+            active: activeTicketsTotal,
+            completed: allTickets.filter((t) =>
+              ["completed", "DEPLOYED", "resolved", "closed"].includes(
+                t.status,
+              ),
+            ).length,
             breakdown: {
-              TSK: activeTickets.length,
-              CHG: 0,
-              INC: 0,
+              TSK: activeTasksList.length,
+              CHG: activeChangesList.length,
+              INC: activeIncidentsList.length,
             },
-            tickets,
+            tickets: allTickets,
           },
           overtime_approvals: {
             overtime_requests: overtimeApprovals,
-            approvals,
+            approvals: [], // optional; keep existing approvals query if needed
           },
         },
       },
