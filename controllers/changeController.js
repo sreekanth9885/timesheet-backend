@@ -358,3 +358,198 @@ exports.create = async (req, res, next) => {
     next(error);
   }
 };
+/* ── PUT /api/changes/:id ────────────────────────────── */
+exports.update = async (req, res, next) => {
+  try {
+    const orgId = requireOrg(req);
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;
+
+    // Load existing row scoped to org
+    const [rows] = await pool.query(
+      `SELECT id, created_by, approval_status, change_number, title
+         FROM changes
+        WHERE id = ? AND organization_id = ?
+        LIMIT 1`,
+      [req.params.id, orgId],
+    );
+    const existing = rows[0];
+    if (!existing) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Change not found" });
+    }
+
+    // Permission gate
+    if (isEmployee) {
+      if (Number(existing.created_by) !== Number(req.user.id)) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only edit changes you created",
+        });
+      }
+      if (!["DRAFT", "PENDING CAB"].includes(existing.approval_status)) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot edit a change with status "${existing.approval_status}". Only DRAFT or PENDING CAB changes are editable.`,
+        });
+      }
+    }
+
+    const {
+      title,
+      description,
+      project_id,
+      department_id,
+      environment,
+      linked_task_id,
+      change_type,
+      priority,
+      risk_level,
+      approver_id,
+      assigned_to,
+      scheduled_start,
+      scheduled_end,
+      deployment_window,
+      estimated_hours,
+      business_justification,
+      action_plan,
+      contingency_plan,
+    } = req.body;
+
+    const start = scheduled_start || deployment_window;
+    if (!title || !start) {
+      return res.status(400).json({
+        success: false,
+        message: "Title and scheduled start are required",
+      });
+    }
+
+    if (scheduled_end && new Date(scheduled_end) <= new Date(start)) {
+      return res.status(400).json({
+        success: false,
+        message: "Scheduled end must be after scheduled start",
+      });
+    }
+
+    if (approver_id) {
+      const approver = await findUserInOrg(approver_id, orgId);
+      if (!approver) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Approver not in org" });
+      }
+      if (Number(approver.role_id) === ROLES.EMPLOYEE) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Approver must be an admin" });
+      }
+    }
+    if (assigned_to) {
+      const assignee = await findUserInOrg(assigned_to, orgId);
+      if (!assignee) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Assignee not in org" });
+      }
+    }
+
+    // NOTE: approval_status, change_number, created_by, assigned_by_id
+    // are intentionally NOT in the SET clause — they're immutable via edit.
+    await pool.query(
+      `UPDATE changes SET
+         title = ?, description = ?, change_type = ?, priority = ?,
+         risk_level = ?, project_id = ?, department_id = ?, environment = ?,
+         linked_task_id = ?, assigned_to = ?, approver_id = ?,
+         deployment_window = ?, scheduled_start = ?, scheduled_end = ?,
+         estimated_hours = ?, business_justification = ?,
+         action_plan = ?, contingency_plan = ?, updated_at = NOW()
+       WHERE id = ? AND organization_id = ?`,
+      [
+        title,
+        description || null,
+        change_type || "NORMAL",
+        priority || "MEDIUM",
+        risk_level || "MEDIUM",
+        project_id || null,
+        department_id || null,
+        environment || "STAGING",
+        linked_task_id || null,
+        assigned_to || null,
+        approver_id || null,
+        start,
+        start,
+        scheduled_end || null,
+        estimated_hours || null,
+        business_justification || null,
+        action_plan || null,
+        contingency_plan || null,
+        req.params.id,
+        orgId,
+      ],
+    );
+
+    await auditLog(req, "UPDATE", "CHANGE", req.params.id, existing, req.body);
+
+    res.json({ success: true, message: "Change updated" });
+  } catch (error) {
+    if (error.status) {
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
+
+/* ── DELETE /api/changes/:id ─────────────────────────── */
+exports.delete = async (req, res, next) => {
+  try {
+    const orgId = requireOrg(req);
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;
+
+    const [rows] = await pool.query(
+      `SELECT id, created_by, approval_status, change_number, title
+         FROM changes
+        WHERE id = ? AND organization_id = ?
+        LIMIT 1`,
+      [req.params.id, orgId],
+    );
+    const existing = rows[0];
+    if (!existing) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Change not found" });
+    }
+
+    if (isEmployee) {
+      if (Number(existing.created_by) !== Number(req.user.id)) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only delete changes you created",
+        });
+      }
+      if (!["DRAFT", "PENDING CAB"].includes(existing.approval_status)) {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot delete a change with status "${existing.approval_status}". Only DRAFT or PENDING CAB changes are deletable.`,
+        });
+      }
+    }
+
+    await pool.query(
+      `DELETE FROM changes WHERE id = ? AND organization_id = ?`,
+      [req.params.id, orgId],
+    );
+
+    await auditLog(req, "DELETE", "CHANGE", req.params.id, existing, null);
+
+    res.json({ success: true, message: "Change deleted" });
+  } catch (error) {
+    if (error.status) {
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
