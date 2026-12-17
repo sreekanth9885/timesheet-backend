@@ -33,6 +33,14 @@ const ENTITY = {
     approvedValue: "approved",
     rejectedValue: "rejected",
   },
+  change: {
+    table: "changes",
+    statusColumn: "approval_status",
+    pendingValue: "PENDING CAB",
+    ownerColumn: "created_by",
+    approvedValue: "APPROVED",
+    rejectedValue: "REJECTED",
+  },
 };
 
 /* ── Guards ──────────────────────────────────────────── */
@@ -61,7 +69,7 @@ function getEntityMeta(entity_type) {
   if (!meta) {
     throw Object.assign(
       new Error(
-        "Invalid entity_type. Must be one of: timesheet, overtime, task",
+        "Invalid entity_type. Must be one of: timesheet, overtime, task, change",
       ),
       { status: 400 },
     );
@@ -76,10 +84,14 @@ function getEntityMeta(entity_type) {
  */
 async function loadAndValidateEntity(conn, entity_type, entity_id, req, orgId) {
   const meta = getEntityMeta(entity_type);
-
+  const selectCols = [
+    "id",
+    `${meta.ownerColumn} AS owner_id`,
+    `${meta.statusColumn} AS current_status`,
+  ];
+  if (entity_type === "change") selectCols.push("approver_id");
   const [rows] = await conn.query(
-    `SELECT id, ${meta.ownerColumn} AS owner_id,
-            ${meta.statusColumn} AS current_status
+    `SELECT ${selectCols.join(", ")}
        FROM ${meta.table}
       WHERE id = ? AND organization_id = ?
       LIMIT 1
@@ -118,6 +130,19 @@ async function loadAndValidateEntity(conn, entity_type, entity_id, req, orgId) {
       { status: 403 },
     );
   }
+  if (entity_type === "change" && row.approver_id) {
+    const isDesignatedApprover =
+      Number(row.approver_id) === Number(req.user.id);
+    const isSuperAdmin = roleId === ROLES.SUPER_ADMIN;
+    if (!isDesignatedApprover && !isSuperAdmin) {
+      throw Object.assign(
+        new Error(
+          "Only the designated approver or a Super Admin can act on this change.",
+        ),
+        { status: 403 },
+      );
+    }
+  }
 
   return { meta, row, isSelf };
 }
@@ -127,7 +152,36 @@ exports.getPending = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
     ensureAdmin(req);
+    let changesWhere = `c.approval_status = 'PENDING CAB' AND c.organization_id = ?`;
+    const changesParams = [orgId];
 
+    if (Number(req.user.role_id) !== ROLES.SUPER_ADMIN) {
+      changesWhere += ` AND (c.approver_id = ? OR c.approver_id IS NULL)`;
+      changesParams.push(req.user.id);
+    }
+    const [changes] = await pool.query(
+      `SELECT
+         c.id, c.change_number, c.title, c.description,
+         c.change_type, c.priority, c.risk_level,
+         c.approval_status, c.scheduled_start, c.scheduled_end,
+         c.deployment_window, c.business_justification,
+         c.estimated_hours, c.approver_id,
+         c.project_id, p.project_code, p.name AS project_name,
+         c.assigned_to,
+         CONCAT(u.first_name, ' ', u.last_name) AS assigned_to_name,
+         c.assigned_by_id,
+         CONCAT(ab.first_name, ' ', ab.last_name) AS assigned_by_name,
+         c.created_by
+       FROM changes c
+       LEFT JOIN projects p
+         ON p.id = c.project_id AND p.organization_id = c.organization_id
+       LEFT JOIN users u
+         ON u.id = c.assigned_to AND u.organization_id = c.organization_id
+       LEFT JOIN users ab
+         ON ab.id = c.assigned_by_id AND ab.organization_id = c.organization_id
+       WHERE ${changesWhere}`,
+      changesParams,
+    );
     /* Timesheets */
     const [timesheets] = await pool.query(
       `SELECT t.*, p.name AS project_name,
@@ -172,7 +226,7 @@ exports.getPending = async (req, res, next) => {
       [orgId],
     );
 
-    res.json({ success: true, data: { timesheets, overtime, tasks } });
+    res.json({ success: true, data: { timesheets, overtime, tasks, changes } });
   } catch (error) {
     if (error.status) {
       return res

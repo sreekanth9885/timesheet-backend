@@ -1,6 +1,8 @@
 const pool = require("../config/database");
 const auditLog = require("../middleware/auditLog");
 
+const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 };   // ◀ NEW
+
 function requireOrg(req) {
   const orgId = req.user?.organization_id;
   if (!orgId) {
@@ -11,18 +13,49 @@ function requireOrg(req) {
   return Number(orgId);
 }
 
+// ◀ NEW — validate user belongs to org (mirrors tasks' findUserInOrg)
+async function findUserInOrg(userId, orgId) {
+  const [rows] = await pool.query(
+    `SELECT id, first_name, last_name, role_id FROM users
+      WHERE id = ? AND organization_id = ? LIMIT 1`,
+    [userId, orgId],
+  );
+  return rows[0] || null;
+}
+
+const displayStatusSql = `
+  CASE
+    WHEN c.approval_status = 'PENDING CAB' THEN 'PENDING_APPROVAL'
+    WHEN c.approval_status = 'APPROVED'
+      AND c.scheduled_start IS NOT NULL
+      AND c.scheduled_end IS NOT NULL
+      AND NOW() BETWEEN c.scheduled_start AND c.scheduled_end THEN 'IN_PROGRESS'
+    WHEN c.approval_status = 'APPROVED' THEN 'SCHEDULED'
+    WHEN c.approval_status = 'DEPLOYED' THEN 'IMPLEMENTED'
+    WHEN c.approval_status = 'REJECTED' THEN 'REJECTED'
+    WHEN c.approval_status = 'DRAFT' THEN 'DRAFT'
+    ELSE c.approval_status
+  END
+`;
+
 /* ── GET /api/changes ────────────────────────────────── */
 exports.getAll = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+
     let {
       page = 1,
       limit = 10,
       search = "",
-      filter_type = "", // "project" | "department"
-      filter_id = "", // project_id or department_id
+      filter_type = "",
+      filter_id = "",
       environment = "",
       status = "",
+      status_group = "",
+      change_type = "",
+      risk_level = "",
+      priority = "",
     } = req.query;
 
     const pageNum = Math.max(1, Number(page) || 1);
@@ -32,9 +65,17 @@ exports.getAll = async (req, res, next) => {
     let where = `WHERE c.organization_id = ?`;
     const params = [orgId];
 
+    // ◀ NEW — employees see only changes they're involved in
+    // (assigned to them OR created by them). Mirrors tasks' assigned_to filter
+    // and timesheets' employee_id filter.
+    if (isEmployee) {
+      where += ` AND (c.assigned_to = ? OR c.created_by = ?)`;
+      params.push(req.user.id, req.user.id);
+    }
+
     if (search) {
-      where += ` AND (c.change_number LIKE ? OR c.title LIKE ?)`;
-      params.push(`%${search}%`, `%${search}%`);
+      where += ` AND (c.change_number LIKE ? OR c.title LIKE ? OR c.description LIKE ?)`;
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
     }
     if (filter_type === "project" && filter_id) {
       where += ` AND c.project_id = ?`;
@@ -43,13 +84,20 @@ exports.getAll = async (req, res, next) => {
       where += ` AND c.department_id = ?`;
       params.push(Number(filter_id));
     }
-    if (environment) {
-      where += ` AND c.environment = ?`;
-      params.push(environment);
-    }
-    if (status) {
-      where += ` AND c.approval_status = ?`;
-      params.push(status);
+    if (environment) { where += ` AND c.environment = ?`; params.push(environment); }
+    if (status) { where += ` AND c.approval_status = ?`; params.push(status); }
+    if (change_type) { where += ` AND c.change_type = ?`; params.push(change_type); }
+    if (risk_level) { where += ` AND c.risk_level = ?`; params.push(risk_level); }
+    if (priority) { where += ` AND c.priority = ?`; params.push(priority); }
+
+    if (status_group) {
+      const groupMap = {
+        pending: `c.approval_status = 'PENDING CAB'`,
+        scheduled: `c.approval_status = 'APPROVED'`,
+        implemented: `c.approval_status = 'DEPLOYED'`,
+        rejected: `c.approval_status = 'REJECTED'`,
+      };
+      if (groupMap[status_group]) where += ` AND ${groupMap[status_group]}`;
     }
 
     const [[countRow]] = await pool.query(
@@ -60,21 +108,23 @@ exports.getAll = async (req, res, next) => {
 
     const [rows] = await pool.query(
       `SELECT
-          c.id,
-          c.change_number,
-          c.title,
-          c.description,
-          c.environment,
-          c.approval_status,
-          c.deployment_window,
-          c.project_id,
-          p.project_code,
-          p.name AS project_name,
-          c.department_id,
-          d.name AS department_name,
-          c.linked_task_id,
-          t.name AS linked_task_name,
-          CONCAT('TSK-', LPAD(t.id, 3, '0')) AS linked_task_code
+          c.id, c.change_number, c.title, c.description,
+          c.change_type, c.priority, c.risk_level, c.environment,
+          c.approval_status, ${displayStatusSql} AS status,
+          c.deployment_window, c.scheduled_start, c.scheduled_end,
+          c.estimated_hours, c.business_justification,
+          c.action_plan, c.contingency_plan,
+          c.project_id, p.project_code, p.name AS project_name,
+          c.department_id, d.name AS department_name,
+          c.linked_task_id, t.name AS linked_task_name,
+          CONCAT('TSK-', LPAD(t.id, 3, '0')) AS linked_task_code,
+          c.assigned_to,
+          CONCAT(u.first_name, ' ', u.last_name) AS assigned_to_name,
+          c.assigned_by_id,
+          CONCAT(ab.first_name, ' ', ab.last_name) AS assigned_by_name,
+          c.approver_id,
+          CONCAT(ap.first_name, ' ', ap.last_name) AS approver_name,
+          c.created_by
        FROM changes c
        LEFT JOIN projects p
          ON p.id = c.project_id AND p.organization_id = c.organization_id
@@ -82,8 +132,14 @@ exports.getAll = async (req, res, next) => {
          ON d.id = c.department_id AND d.organization_id = c.organization_id
        LEFT JOIN tasks t
          ON t.id = c.linked_task_id AND t.organization_id = c.organization_id
+       LEFT JOIN users u
+         ON u.id = c.assigned_to AND u.organization_id = c.organization_id
+       LEFT JOIN users ab
+         ON ab.id = c.assigned_by_id AND ab.organization_id = c.organization_id
+       LEFT JOIN users ap
+         ON ap.id = c.approver_id AND ap.organization_id = c.organization_id
        ${where}
-       ORDER BY c.deployment_window DESC, c.id DESC
+       ORDER BY COALESCE(c.scheduled_start, c.deployment_window) DESC, c.id DESC
        LIMIT ? OFFSET ?`,
       [...params, limitNum, offset],
     );
@@ -100,9 +156,65 @@ exports.getAll = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res
-        .status(error.status)
-        .json({ success: false, message: error.message });
+      return res.status(error.status).json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
+
+/* ── GET /api/changes/stats ──────────────────────────── */
+exports.getStats = async (req, res, next) => {
+  try {
+    const orgId = requireOrg(req);
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+
+    let where = `WHERE organization_id = ?`;
+    const params = [orgId];
+
+    // ◀ NEW — same employee filter so the summary cards match the table
+    if (isEmployee) {
+      where += ` AND (assigned_to = ? OR created_by = ?)`;
+      params.push(req.user.id, req.user.id);
+    }
+
+    const [[row]] = await pool.query(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN approval_status = 'PENDING CAB' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN approval_status = 'APPROVED' THEN 1 ELSE 0 END) AS scheduled,
+         SUM(CASE WHEN approval_status = 'DEPLOYED' THEN 1 ELSE 0 END) AS implemented,
+         SUM(CASE WHEN approval_status = 'REJECTED' THEN 1 ELSE 0 END) AS rejected,
+         SUM(CASE
+               WHEN change_type = 'EMERGENCY'
+                AND approval_status NOT IN ('DEPLOYED','REJECTED')
+               THEN 1 ELSE 0
+             END) AS urgent_active
+       FROM changes
+       ${where}`,
+      params,
+    );
+
+    const implemented = Number(row.implemented || 0);
+    const rejected = Number(row.rejected || 0);
+    const completed = implemented + rejected;
+    const completion_success_rate =
+      completed > 0 ? Number(((implemented / completed) * 100).toFixed(1)) : 0;
+
+    res.json({
+      success: true,
+      data: {
+        total: Number(row.total || 0),
+        pending: Number(row.pending || 0),
+        scheduled: Number(row.scheduled || 0),
+        implemented,
+        rejected,
+        urgent_active: Number(row.urgent_active || 0),
+        completion_success_rate,
+      },
+    });
+  } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -112,6 +224,8 @@ exports.getAll = async (req, res, next) => {
 exports.create = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+
     const {
       title,
       description = null,
@@ -121,16 +235,58 @@ exports.create = async (req, res, next) => {
       linked_task_id = null,
       approval_status = "PENDING CAB",
       deployment_window,
+      change_type = "NORMAL",
+      priority = "MEDIUM",
+      risk_level = "MEDIUM",
+      approver_id = null,
+      assigned_by_id = null,
+      assigned_to = null,
+      scheduled_start = null,
+      scheduled_end = null,
+      estimated_hours = null,
+      business_justification = null,
+      action_plan = null,
+      contingency_plan = null,
     } = req.body;
 
-    if (!title || !deployment_window) {
+    const start = scheduled_start || deployment_window;
+    if (!title || !start) {
       return res.status(400).json({
         success: false,
-        message: "Title and deployment window are required.",
+        message: "Title and scheduled start / deployment window are required.",
       });
     }
 
-    // Generate next CHG-xxx per org
+    // ◀ NEW — validate approver & assignee belong to this org
+    if (approver_id) {
+      const approver = await findUserInOrg(approver_id, orgId);
+      if (!approver) {
+        return res.status(400).json({
+          success: false,
+          message: "Approver does not belong to your organization",
+        });
+      }
+      if (Number(approver.role_id) === ROLES.EMPLOYEE) {
+        return res.status(400).json({
+          success: false,
+          message: "Approver must be an administrator",
+        });
+      }
+    }
+    if (assigned_to) {
+      const assignee = await findUserInOrg(assigned_to, orgId);
+      if (!assignee) {
+        return res.status(400).json({
+          success: false,
+          message: "Assigned user does not belong to your organization",
+        });
+      }
+    }
+
+    // ◀ NEW — employees cannot self-approve at creation time.
+    // Mirrors tasks: employee-created → approval_status = 'pending'.
+    const finalApprovalStatus = isEmployee ? "PENDING CAB" : approval_status;
+
     const [[last]] = await pool.query(
       `SELECT COALESCE(MAX(CAST(SUBSTRING(change_number, 5) AS UNSIGNED)), 200) AS max_num
          FROM changes
@@ -140,22 +296,43 @@ exports.create = async (req, res, next) => {
     const nextNum = Number(last.max_num) + 1;
     const change_number = `CHG-${nextNum}`;
 
+    // ◀ NEW — assigned_by_id defaults to creator; employees can only
+    // self-initiate so we don't trust a body-supplied value for them.
+    const assignedBy = isEmployee
+      ? req.user.id
+      : assigned_by_id || req.user.id;
+
     const [result] = await pool.query(
       `INSERT INTO changes
-         (change_number, title, description, project_id, department_id,
-          environment, linked_task_id, approval_status, deployment_window,
+         (change_number, title, description, change_type, priority, risk_level,
+          project_id, department_id, environment, linked_task_id,
+          assigned_to, assigned_by_id, approver_id, approval_status,
+          deployment_window, scheduled_start, scheduled_end, estimated_hours,
+          business_justification, action_plan, contingency_plan,
           created_by, organization_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         change_number,
         title,
         description,
+        change_type,
+        priority,
+        risk_level,
         project_id || null,
         department_id || null,
         environment,
         linked_task_id || null,
-        approval_status,
-        deployment_window,
+        assigned_to || null,
+        assignedBy,
+        approver_id || null,
+        finalApprovalStatus,
+        start,
+        start,
+        scheduled_end || null,
+        estimated_hours || null,
+        business_justification || null,
+        action_plan || null,
+        contingency_plan || null,
         req.user.id,
         orgId,
       ],
@@ -164,6 +341,10 @@ exports.create = async (req, res, next) => {
     await auditLog(req, "CREATE", "CHANGE", result.insertId, null, {
       change_number,
       title,
+      change_type,
+      risk_level,
+      approval_status: finalApprovalStatus,
+      organization_id: orgId,
     });
 
     res.status(201).json({
@@ -172,9 +353,7 @@ exports.create = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res
-        .status(error.status)
-        .json({ success: false, message: error.message });
+      return res.status(error.status).json({ success: false, message: error.message });
     }
     next(error);
   }

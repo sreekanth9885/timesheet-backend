@@ -8,5 +8,5 @@ router.use(auth);
 
 router.get("/", changeController.getAll);
 router.post("/", roleCheck([1, 2]), changeController.create);
-
+router.get("/stats", changeController.getStats);
 module.exports = router;
