@@ -24,6 +24,7 @@ const settingsRoutes = require("./routes/settings.routes");
 const auditRoutes = require("./routes/audit.routes");
 const organizationRoutes = require("./routes/organization.routes");
 const changeRoutes = require("./routes/changes.routes");
+const incidentsRoutes = require("./routes/incidents.routes");
 const app = express();
 
 // CORS configuration
@@ -82,7 +83,7 @@ app.use("/api/audit-logs", auditRoutes);
 app.use("/api/organizations", organizationRoutes);
 app.use("/api/super-admin", require("./routes/superAdmin"));
 app.use("/api/changes", changeRoutes);
-
+app.use("/api/incidents", incidentsRoutes);
 // Global Error Handler
 app.use(errorHandler);
 
