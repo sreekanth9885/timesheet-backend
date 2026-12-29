@@ -763,47 +763,64 @@ exports.getProfile = async (req, res, next) => {
       activeChangesList.length +
       activeIncidentsList.length;
 
-    // 5. Recent weekly timesheet activity
+    // 5. Recent weekly timesheet activity — status derived from entry rows
     const [recentActivity] = await pool.query(
       `SELECT
           weekly.week_start,
           DATE_ADD(weekly.week_start, INTERVAL 6 DAY) AS week_end,
           WEEK(weekly.week_start, 3) AS week_number,
           weekly.total_hours,
+          weekly.regular_hours,
           weekly.overtime_hours,
-          COALESCE(tw.status, 'draft') AS status
+          CASE
+            WHEN weekly.approved_count = weekly.entry_count THEN 'approved'
+            WHEN weekly.rejected_count  > 0                  THEN 'rejected'
+            WHEN weekly.submitted_count > 0                  THEN 'submitted'
+            ELSE 'draft'
+          END AS status
        FROM (
           SELECT
             DATE_SUB(t.date, INTERVAL WEEKDAY(t.date) DAY) AS week_start,
-            SUM(t.total_hours) AS total_hours,
-            SUM(t.overtime_hours) AS overtime_hours
+            SUM(t.total_hours)    AS total_hours,
+            SUM(t.regular_hours)  AS regular_hours,
+            SUM(t.overtime_hours) AS overtime_hours,
+            COUNT(*)                                                        AS entry_count,
+            SUM(CASE WHEN t.status = 'approved' THEN 1 ELSE 0 END)          AS approved_count,
+            SUM(CASE WHEN t.status = 'rejected' THEN 1 ELSE 0 END)          AS rejected_count,
+            SUM(CASE WHEN t.status IN ('submitted','pending') THEN 1 ELSE 0 END) AS submitted_count
           FROM timesheet_entries t
           WHERE t.employee_id = ?
             AND t.organization_id = ?
           GROUP BY DATE_SUB(t.date, INTERVAL WEEKDAY(t.date) DAY)
        ) weekly
-       LEFT JOIN timesheet_weeks tw
-         ON tw.employee_id = ?
-        AND tw.organization_id = ?
-        AND tw.week_start = weekly.week_start
        ORDER BY weekly.week_start DESC
        LIMIT 5`,
-      [employeeId, orgId, employeeId, orgId],
+      [employeeId, orgId],
     );
 
-    // 6. Full Timesheet History
+    // 6. Full Timesheet History — status derived from entry rows
     const [timesheetHistory] = await pool.query(
       `SELECT
           tw.id,
           tw.week_start,
           DATE_ADD(tw.week_start, INTERVAL 6 DAY) AS week_end,
           WEEK(tw.week_start, 3) AS week_number,
-          tw.status,
           tw.notes,
           tw.submitted_at,
-          COALESCE(SUM(te.total_hours), 0) AS total_hours,
-          COALESCE(SUM(te.regular_hours), 0) AS regular_hours,
-          COALESCE(SUM(te.overtime_hours), 0) AS overtime_hours
+          COALESCE(SUM(te.total_hours), 0)    AS total_hours,
+          COALESCE(SUM(te.regular_hours), 0)  AS regular_hours,
+          COALESCE(SUM(te.overtime_hours), 0) AS overtime_hours,
+          CASE
+            WHEN COUNT(te.id) = 0
+              THEN COALESCE(tw.status, 'draft')
+            WHEN SUM(CASE WHEN te.status = 'approved' THEN 1 ELSE 0 END) = COUNT(te.id)
+              THEN 'approved'
+            WHEN SUM(CASE WHEN te.status = 'rejected' THEN 1 ELSE 0 END) > 0
+              THEN 'rejected'
+            WHEN SUM(CASE WHEN te.status IN ('submitted','pending') THEN 1 ELSE 0 END) > 0
+              THEN 'submitted'
+            ELSE 'draft'
+          END AS status
        FROM timesheet_weeks tw
        LEFT JOIN timesheet_entries te
          ON te.employee_id = tw.employee_id
