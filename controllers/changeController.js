@@ -1,7 +1,7 @@
 const pool = require("../config/database");
 const auditLog = require("../middleware/auditLog");
 
-const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 };   // ◀ NEW
+const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 }; // ◀ NEW
 
 function requireOrg(req) {
   const orgId = req.user?.organization_id;
@@ -42,7 +42,7 @@ const displayStatusSql = `
 exports.getAll = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
-    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE; // ◀ NEW
 
     let {
       page = 1,
@@ -84,11 +84,26 @@ exports.getAll = async (req, res, next) => {
       where += ` AND c.department_id = ?`;
       params.push(Number(filter_id));
     }
-    if (environment) { where += ` AND c.environment = ?`; params.push(environment); }
-    if (status) { where += ` AND c.approval_status = ?`; params.push(status); }
-    if (change_type) { where += ` AND c.change_type = ?`; params.push(change_type); }
-    if (risk_level) { where += ` AND c.risk_level = ?`; params.push(risk_level); }
-    if (priority) { where += ` AND c.priority = ?`; params.push(priority); }
+    if (environment) {
+      where += ` AND c.environment = ?`;
+      params.push(environment);
+    }
+    if (status) {
+      where += ` AND c.approval_status = ?`;
+      params.push(status);
+    }
+    if (change_type) {
+      where += ` AND c.change_type = ?`;
+      params.push(change_type);
+    }
+    if (risk_level) {
+      where += ` AND c.risk_level = ?`;
+      params.push(risk_level);
+    }
+    if (priority) {
+      where += ` AND c.priority = ?`;
+      params.push(priority);
+    }
 
     if (status_group) {
       const groupMap = {
@@ -156,7 +171,9 @@ exports.getAll = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -166,7 +183,7 @@ exports.getAll = async (req, res, next) => {
 exports.getStats = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
-    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE; // ◀ NEW
 
     let where = `WHERE organization_id = ?`;
     const params = [orgId];
@@ -214,7 +231,9 @@ exports.getStats = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -224,7 +243,7 @@ exports.getStats = async (req, res, next) => {
 exports.create = async (req, res, next) => {
   try {
     const orgId = requireOrg(req);
-    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE;   // ◀ NEW
+    const isEmployee = Number(req.user.role_id) === ROLES.EMPLOYEE; // ◀ NEW
 
     const {
       title,
@@ -298,9 +317,7 @@ exports.create = async (req, res, next) => {
 
     // ◀ NEW — assigned_by_id defaults to creator; employees can only
     // self-initiate so we don't trust a body-supplied value for them.
-    const assignedBy = isEmployee
-      ? req.user.id
-      : assigned_by_id || req.user.id;
+    const assignedBy = isEmployee ? req.user.id : assigned_by_id || req.user.id;
 
     const [result] = await pool.query(
       `INSERT INTO changes
@@ -353,7 +370,9 @@ exports.create = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -544,6 +563,102 @@ exports.delete = async (req, res, next) => {
     await auditLog(req, "DELETE", "CHANGE", req.params.id, existing, null);
 
     res.json({ success: true, message: "Change deleted" });
+  } catch (error) {
+    if (error.status) {
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
+/* PATCH /api/changes/:id/status  — assignee or admin */
+exports.updateStatus = async (req, res, next) => {
+  try {
+    const orgId = requireOrg(req);
+    const changeId = Number(req.params.id);
+    const { status } = req.body;
+
+    if (!["IN_PROGRESS", "IMPLEMENTED"].includes(status)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid target status" });
+    }
+
+    const [[change]] = await pool.query(
+      `SELECT id, assigned_to, approval_status, scheduled_start, created_by
+         FROM changes
+        WHERE id = ? AND organization_id = ?
+        LIMIT 1`,
+      [changeId, orgId],
+    );
+
+    if (!change) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Change not found" });
+    }
+
+    const roleId = Number(req.user.role_id);
+    const isAdmin = roleId === 1 || roleId === 2;
+    const isAssignee = Number(change.assigned_to) === Number(req.user.id);
+
+    if (!isAdmin && !isAssignee) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Only the assigned employee or an admin can update this change.",
+      });
+    }
+
+    if (change.approval_status !== "APPROVED") {
+      return res.status(400).json({
+        success: false,
+        message: "Only approved changes can move to In Progress / Implemented.",
+      });
+    }
+
+    if (status === "IN_PROGRESS") {
+      /* Force the derived status to become IN_PROGRESS.
+         The backend computes IN_PROGRESS when
+             approval_status = 'APPROVED' AND scheduled_start <= NOW().
+         Setting scheduled_start to NOW() (or keeping an earlier value)
+         satisfies that condition. */
+      await pool.query(
+        `UPDATE changes
+            SET scheduled_start = LEAST(COALESCE(scheduled_start, NOW()), NOW()),
+                updated_at = NOW()
+          WHERE id = ? AND organization_id = ?`,
+        [changeId, orgId],
+      );
+    } else {
+      /* IMPLEMENTED — approval_status = 'DEPLOYED' is what the
+         backend maps to the IMPLEMENTED badge. */
+      await pool.query(
+        `UPDATE changes
+            SET approval_status = 'DEPLOYED',
+                updated_at = NOW()
+          WHERE id = ? AND organization_id = ?`,
+        [changeId, orgId],
+      );
+    }
+
+    await auditLog(
+      req,
+      "UPDATE_STATUS",
+      "CHANGE",
+      changeId,
+      { approval_status: change.approval_status },
+      { target: status },
+    );
+
+    res.json({
+      success: true,
+      message:
+        status === "IMPLEMENTED"
+          ? "Change marked as Completed"
+          : "Change marked as In Progress",
+    });
   } catch (error) {
     if (error.status) {
       return res
