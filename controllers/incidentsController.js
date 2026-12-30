@@ -7,7 +7,9 @@ const ROLES = { SUPER_ADMIN: 1, ORG_ADMIN: 2, EMPLOYEE: 3 };
 function requireOrg(req) {
   const orgId = req.user?.organization_id;
   if (!orgId) {
-    throw Object.assign(new Error("Organization context missing"), { status: 403 });
+    throw Object.assign(new Error("Organization context missing"), {
+      status: 403,
+    });
   }
   return Number(orgId);
 }
@@ -66,9 +68,18 @@ exports.getAll = async (req, res, next) => {
       where += ` AND i.status IN ('resolved','closed')`;
     }
 
-    if (status)      { where += ` AND i.status = ?`;   params.push(status); }
-    if (severity)    { where += ` AND i.severity = ?`; params.push(severity); }
-    if (priority)    { where += ` AND i.priority = ?`; params.push(priority); }
+    if (status) {
+      where += ` AND i.status = ?`;
+      params.push(status);
+    }
+    if (severity) {
+      where += ` AND i.severity = ?`;
+      params.push(severity);
+    }
+    if (priority) {
+      where += ` AND i.priority = ?`;
+      params.push(priority);
+    }
 
     if (filter_type === "project" && filter_id) {
       where += ` AND i.project_id = ?`;
@@ -132,7 +143,9 @@ exports.getAll = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -233,7 +246,9 @@ exports.getStats = async (req, res, next) => {
     const onTimeTotal = Number(onTimeRow.total || 0);
     const onTimeMet = Number(onTimeRow.met || 0);
     const onTimeRate =
-      onTimeTotal > 0 ? Number(((onTimeMet / onTimeTotal) * 100).toFixed(1)) : 0;
+      onTimeTotal > 0
+        ? Number(((onTimeMet / onTimeTotal) * 100).toFixed(1))
+        : 0;
 
     res.json({
       success: true,
@@ -256,7 +271,9 @@ exports.getStats = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -346,7 +363,9 @@ exports.create = async (req, res, next) => {
     });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -368,7 +387,9 @@ exports.update = async (req, res, next) => {
     );
     const existing = rows[0];
     if (!existing) {
-      return res.status(404).json({ success: false, message: "Incident not found" });
+      return res
+        .status(404)
+        .json({ success: false, message: "Incident not found" });
     }
 
     /* Employees can edit incidents they created or are assigned to */
@@ -399,13 +420,17 @@ exports.update = async (req, res, next) => {
     } = req.body;
 
     if (!title) {
-      return res.status(400).json({ success: false, message: "Title is required" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Title is required" });
     }
 
     const VALID = ["open", "in_progress", "on_hold", "resolved", "closed"];
     const newStatus = status || existing.status;
     if (status && !VALID.includes(status)) {
-      return res.status(400).json({ success: false, message: "Invalid status" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid status" });
     }
 
     /* Root cause + resolution required once resolving */
@@ -433,8 +458,10 @@ exports.update = async (req, res, next) => {
     const wasResolved = ["resolved", "closed"].includes(existing.status);
     const willBeResolved = ["resolved", "closed"].includes(newStatus);
     let resolvedAtClause = "";
-    if (willBeResolved && !wasResolved) resolvedAtClause = ", resolved_at = NOW()";
-    else if (!willBeResolved && wasResolved) resolvedAtClause = ", resolved_at = NULL";
+    if (willBeResolved && !wasResolved)
+      resolvedAtClause = ", resolved_at = NOW()";
+    else if (!willBeResolved && wasResolved)
+      resolvedAtClause = ", resolved_at = NULL";
 
     await pool.query(
       `UPDATE incidents SET
@@ -461,12 +488,21 @@ exports.update = async (req, res, next) => {
       ],
     );
 
-    await auditLog(req, "UPDATE", "INCIDENT", req.params.id, existing, req.body);
+    await auditLog(
+      req,
+      "UPDATE",
+      "INCIDENT",
+      req.params.id,
+      existing,
+      req.body,
+    );
 
     res.json({ success: true, message: "Incident updated" });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
@@ -488,7 +524,9 @@ exports.delete = async (req, res, next) => {
     );
     const existing = rows[0];
     if (!existing) {
-      return res.status(404).json({ success: false, message: "Incident not found" });
+      return res
+        .status(404)
+        .json({ success: false, message: "Incident not found" });
     }
 
     if (isEmployee) {
@@ -516,7 +554,118 @@ exports.delete = async (req, res, next) => {
     res.json({ success: true, message: "Incident deleted" });
   } catch (error) {
     if (error.status) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
+    }
+    next(error);
+  }
+};
+/* ── PATCH /api/incidents/:id/status ─────────────────── */
+exports.updateStatus = async (req, res, next) => {
+  try {
+    const orgId = requireOrg(req);
+    const incidentId = Number(req.params.id);
+    const { status, root_cause, resolution_action } = req.body;
+    const userId = Number(req.user.id);
+    const roleId = Number(req.user.role_id);
+    const isAdmin = roleId === ROLES.SUPER_ADMIN || roleId === ROLES.ORG_ADMIN;
+
+    if (
+      !["open", "in_progress", "on_hold", "resolved", "closed"].includes(status)
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid status" });
+    }
+
+    const [[existing]] = await pool.query(
+      `SELECT id, created_by, assigned_to, status, incident_number, title,
+              root_cause, resolution_action
+         FROM incidents
+        WHERE id = ? AND organization_id = ?
+        LIMIT 1`,
+      [incidentId, orgId],
+    );
+
+    if (!existing) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Incident not found" });
+    }
+
+    const isAssignee = Number(existing.assigned_to) === userId;
+    const isCreator = Number(existing.created_by) === userId;
+
+    if (!isAdmin && !isAssignee && !isCreator) {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Only the assigned employee, creator, or an admin can update this incident.",
+      });
+    }
+
+    if (existing.status === "closed") {
+      return res.status(400).json({
+        success: false,
+        message: "Closed incidents cannot be modified.",
+      });
+    }
+
+    const willBeResolved = ["resolved", "closed"].includes(status);
+    if (willBeResolved) {
+      const rc = (root_cause ?? existing.root_cause ?? "").trim();
+      const ra = (resolution_action ?? existing.resolution_action ?? "").trim();
+      if (!rc || !ra) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "Root cause and resolution action are required when resolving or closing.",
+        });
+      }
+    }
+
+    const wasResolved = ["resolved", "closed"].includes(existing.status);
+    let resolvedAtClause = "";
+    if (willBeResolved && !wasResolved)
+      resolvedAtClause = ", resolved_at = NOW()";
+    else if (!willBeResolved && wasResolved)
+      resolvedAtClause = ", resolved_at = NULL";
+
+    await pool.query(
+      `UPDATE incidents
+          SET status = ?,
+              root_cause = COALESCE(?, root_cause),
+              resolution_action = COALESCE(?, resolution_action),
+              updated_at = NOW()${resolvedAtClause}
+        WHERE id = ? AND organization_id = ?`,
+      [
+        status,
+        root_cause ?? null,
+        resolution_action ?? null,
+        incidentId,
+        orgId,
+      ],
+    );
+
+    await auditLog(
+      req,
+      "UPDATE_STATUS",
+      "INCIDENT",
+      incidentId,
+      { status: existing.status },
+      { status, root_cause, resolution_action },
+    );
+
+    res.json({
+      success: true,
+      message: `Incident marked as ${status.replace("_", " ")}`,
+    });
+  } catch (error) {
+    if (error.status) {
+      return res
+        .status(error.status)
+        .json({ success: false, message: error.message });
     }
     next(error);
   }
